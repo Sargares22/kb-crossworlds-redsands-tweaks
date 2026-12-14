@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -56,8 +57,8 @@ var (
 	procSHBrowseForFolderW   = modShell32.NewProc("SHBrowseForFolderW")
 	procSHGetPathFromIDListW = modShell32.NewProc("SHGetPathFromIDListW")
 
-	procCoInitializeEx    = modOle32.NewProc("CoInitializeEx")
-	procCoTaskMemFree     = modOle32.NewProc("CoTaskMemFree")
+	procCoInitializeEx       = modOle32.NewProc("CoInitializeEx")
+	procCoTaskMemFree        = modOle32.NewProc("CoTaskMemFree")
 	procInitCommonControlsEx = modComctl32.NewProc("InitCommonControlsEx")
 )
 
@@ -70,7 +71,6 @@ const (
 	wsVisible     = 0x10000000
 	wsTabStop     = 0x00010000
 	wsVScroll     = 0x00200000
-	wsBorder      = 0x00800000
 	wsExClientEdg = 0x00000200
 
 	bsPushButton    = 0x00000000
@@ -91,8 +91,8 @@ const (
 	wmAppLog         = wmApp + 1
 	wmAppDone        = wmApp + 2
 
-	bmGetCheck  = 0x00F0
-	bmSetCheck  = 0x00F1
+	bmGetCheck   = 0x00F0
+	bmSetCheck   = 0x00F1
 	bstUnchecked = 0
 	bstChecked   = 1
 
@@ -119,17 +119,18 @@ const (
 	bifNewDialogStyle    = 0x0040
 	bifNoNewFolderButton = 0x0200
 
-	idEditPath    = 101
-	idBtnBrowse   = 102
-	idLblStatus   = 103
-	idChkUpgrade  = 201
-	idChkExp      = 202
-	idChkShops    = 203
-	idChkBorder   = 204
-	idBtnApply    = 301
-	idBtnCheck    = 302
+	idEditPath     = 101
+	idBtnBrowse    = 102
+	idLblStatus    = 103
+	idChkRedSands  = 200
+	idChkUpgrade   = 201
+	idChkExp       = 202
+	idChkShops     = 203
+	idChkBorder    = 204
+	idBtnApply     = 301
+	idBtnCheck     = 302
 	idBtnUninstall = 303
-	idEditLog     = 401
+	idEditLog      = 401
 )
 
 type wndClassExW struct {
@@ -162,14 +163,14 @@ type msgW struct {
 }
 
 type browseInfoW struct {
-	Owner        uintptr
-	Root         uintptr
-	DisplayName  *uint16
-	Title        *uint16
-	Flags        uint32
-	Callback     uintptr
-	LParam       uintptr
-	Image        int32
+	Owner       uintptr
+	Root        uintptr
+	DisplayName *uint16
+	Title       *uint16
+	Flags       uint32
+	Callback    uintptr
+	LParam      uintptr
+	Image       int32
 }
 
 type initCommonControlsExStruct struct {
@@ -188,6 +189,7 @@ type guiApp struct {
 	edPath      uintptr
 	btnBrowse   uintptr
 	lblStatus   uintptr
+	chkRedSands uintptr
 	chkUpgrade  uintptr
 	chkExp      uintptr
 	chkShops    uintptr
@@ -199,6 +201,7 @@ type guiApp struct {
 	dimLabels   map[uintptr]bool
 
 	backupOverride string
+	packPath       string
 	busy           bool
 	logMu          sync.Mutex
 	logQueue       []string
@@ -281,7 +284,7 @@ func enableCtrl(hw uintptr, en bool) {
 func (a *guiApp) setBusy(busy bool) {
 	a.busy = busy
 	en := !busy
-	for _, hw := range []uintptr{a.edPath, a.btnBrowse, a.chkUpgrade, a.chkExp, a.chkShops, a.chkBorder, a.btnApply, a.btnCheck, a.btnUninst} {
+	for _, hw := range []uintptr{a.edPath, a.btnBrowse, a.chkRedSands, a.chkUpgrade, a.chkExp, a.chkShops, a.chkBorder, a.btnApply, a.btnCheck, a.btnUninst} {
 		enableCtrl(hw, en)
 	}
 }
@@ -325,21 +328,24 @@ func (a *guiApp) refreshGameState(syncCheckboxes bool) {
 	if len(camps) > 0 {
 		campStr = strings.Join(camps, ", ")
 	}
-	sel, any := DetectInstalled(dir)
-	if any {
-		setCtrlText(a.lblStatus, "Найдена игра • Кампании: "+campStr+" (установлены твики)")
-	} else {
-		setCtrlText(a.lblStatus, "Найдена игра • Кампании: "+campStr)
+	packNote := ""
+	if a.packPath != "" {
+		packNote = " • архив " + filepath.Base(a.packPath) + " найден"
 	}
+	sel, any := DetectInstalled(dir)
+	setCtrlText(a.lblStatus, "Кампании: "+campStr+packNote)
 	if syncCheckboxes {
+		canRS := hasRS || a.packPath != ""
 		if any {
+			setChecked(a.chkRedSands, sel.RedSands)
 			setChecked(a.chkUpgrade, sel.Upgrade)
 			setChecked(a.chkExp, sel.CombatExp)
 			setChecked(a.chkShops, sel.Shops)
 			setChecked(a.chkBorder, sel.Borderless)
 		} else {
+			setChecked(a.chkRedSands, canRS)
 			setChecked(a.chkUpgrade, true)
-			setChecked(a.chkExp, hasRS)
+			setChecked(a.chkExp, canRS)
 			setChecked(a.chkShops, true)
 			setChecked(a.chkBorder, true)
 		}
@@ -367,7 +373,7 @@ func (a *guiApp) browseFolder() {
 	}
 }
 
-func (a *guiApp) startWorker(fn func(dir, backup string, logFn func(string))) {
+func (a *guiApp) startWorker(fn func(dir, backup, pack string, logFn func(string))) {
 	if a.busy {
 		return
 	}
@@ -382,8 +388,9 @@ func (a *guiApp) startWorker(fn func(dir, backup string, logFn func(string))) {
 	a.clearLog()
 	a.setBusy(true)
 	backup := a.backupOverride
+	pack := a.packPath
 	go func() {
-		fn(dir, backup, a.postLog)
+		fn(dir, backup, pack, a.postLog)
 		procPostMessageW.Call(a.hwnd, wmAppDone, 0, 0)
 	}()
 }
@@ -412,29 +419,30 @@ func wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			}
 		case idBtnApply:
 			sel := Selection{
+				RedSands:   isChecked(a.chkRedSands),
 				Upgrade:    isChecked(a.chkUpgrade),
 				CombatExp:  isChecked(a.chkExp),
 				Shops:      isChecked(a.chkShops),
 				Borderless: isChecked(a.chkBorder),
 			}
-			a.startWorker(func(dir, backup string, logFn func(string)) {
+			a.startWorker(func(dir, backup, pack string, logFn func(string)) {
 				logFn(fmt.Sprintf("Применение для %s ...", dir))
-				RunApply(dir, backup, sel, logFn)
+				RunApply(dir, backup, pack, sel, logFn)
 			})
 		case idBtnCheck:
-			a.startWorker(func(dir, _ string, logFn func(string)) {
+			a.startWorker(func(dir, _, pack string, logFn func(string)) {
 				logFn(fmt.Sprintf("Проверка %s ...", dir))
-				RunCheck(dir, logFn)
+				RunCheck(dir, pack, logFn)
 			})
 		case idBtnUninstall:
 			ans, _, _ := procMessageBoxW.Call(
 				hwnd,
-				uintptr(unsafe.Pointer(u16p("Удалить все модули KBTweaks, убрать d3d9.dll и kbshops.exe и вернуть ~windowed 0 в game.ini?"))),
+				uintptr(unsafe.Pointer(u16p("Отключить «Красные пески» в app.ini, удалить все модули KBTweaks, убрать d3d9.dll и kbshops.exe и вернуть ~windowed 0 в game.ini?"))),
 				uintptr(unsafe.Pointer(u16p("Откат KBTweaks"))),
 				mbYesNo|mbIconQuestion,
 			)
 			if ans == idYes {
-				a.startWorker(func(dir, backup string, logFn func(string)) {
+				a.startWorker(func(dir, backup, _ string, logFn func(string)) {
 					logFn(fmt.Sprintf("Полный откат в %s ...", dir))
 					RunUninstall(dir, backup, logFn)
 				})
@@ -461,7 +469,7 @@ func wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	return r
 }
 
-func runGUI(initialGameDir, backupOverride string) int {
+func runGUI(initialGameDir, backupOverride, packPath string) int {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -483,6 +491,7 @@ func runGUI(initialGameDir, backupOverride string) int {
 		dpi:            dpi,
 		dimLabels:      map[uintptr]bool{},
 		backupOverride: backupOverride,
+		packPath:       packPath,
 	}
 	activeApp = app
 
@@ -509,7 +518,7 @@ func runGUI(initialGameDir, backupOverride string) int {
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
 	style := uint32(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox)
-	rc := rectW{0, 0, app.s(620), app.s(522)}
+	rc := rectW{0, 0, app.s(640), app.s(572)}
 	procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), uintptr(style), 0, 0)
 	winW := rc.Right - rc.Left
 	winH := rc.Bottom - rc.Top
@@ -521,7 +530,7 @@ func runGUI(initialGameDir, backupOverride string) int {
 	hw, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(clsName)),
-		uintptr(unsafe.Pointer(u16p("KBTweaks — King's Bounty: Crossworlds"))),
+		uintptr(unsafe.Pointer(u16p("Красные пески + KBTweaks — King's Bounty: Crossworlds"))),
 		uintptr(style),
 		uintptr(posX), uintptr(posY), uintptr(winW), uintptr(winH),
 		0, 0, hInst, 0,
@@ -533,41 +542,46 @@ func runGUI(initialGameDir, backupOverride string) int {
 
 	// Row 1: Game path + Browse
 	app.createCtrl(0, "STATIC", "Папка игры:", 0, 16, 17, 84, 20, 0, app.fontNormal)
-	app.edPath = app.createCtrl(wsExClientEdg, "EDIT", initialGameDir, wsTabStop|esAutoHScroll, 102, 14, 412, 24, idEditPath, app.fontNormal)
-	app.btnBrowse = app.createCtrl(0, "BUTTON", "Обзор...", wsTabStop|bsPushButton, 522, 13, 82, 26, idBtnBrowse, app.fontNormal)
+	app.edPath = app.createCtrl(wsExClientEdg, "EDIT", initialGameDir, wsTabStop|esAutoHScroll, 102, 14, 432, 24, idEditPath, app.fontNormal)
+	app.btnBrowse = app.createCtrl(0, "BUTTON", "Обзор...", wsTabStop|bsPushButton, 542, 13, 82, 26, idBtnBrowse, app.fontNormal)
 
-	// Row 2: Detected campaigns / status
-	app.lblStatus = app.createCtrl(0, "STATIC", "", 0, 16, 46, 588, 20, idLblStatus, app.fontNormal)
+	// Row 2: Detected campaigns & pack status
+	app.lblStatus = app.createCtrl(0, "STATIC", "", 0, 16, 46, 608, 20, idLblStatus, app.fontNormal)
 	app.dimLabels[app.lblStatus] = true
 
 	// GroupBox: Modules
-	app.createCtrl(0, "BUTTON", "Модули (отметьте нужные — снятые будут чисто удалены)", bsGroupBox, 16, 72, 588, 212, 0, app.fontNormal)
+	app.createCtrl(0, "BUTTON", "Модули (отметьте нужные — снятые будут чисто отключены)", bsGroupBox, 16, 72, 608, 258, 0, app.fontNormal)
 
 	addMod := func(y, id int, title, desc string) uintptr {
-		cb := app.createCtrl(0, "BUTTON", title, wsTabStop|bsAutoCheckBox, 30, y, 560, 20, id, app.fontBold)
-		dl := app.createCtrl(0, "STATIC", desc, 0, 48, y+20, 544, 18, 0, app.fontNormal)
+		cb := app.createCtrl(0, "BUTTON", title, wsTabStop|bsAutoCheckBox, 30, y, 580, 20, id, app.fontBold)
+		dl := app.createCtrl(0, "STATIC", desc, 0, 48, y+20, 564, 18, 0, app.fontNormal)
 		app.dimLabels[dl] = true
 		return cb
 	}
-	app.chkUpgrade = addMod(96, idChkUpgrade, "Улучшения предметов",
-		"Показывает бонусы следующего тира улучшения в подсказке предмета (все кампании, только Lua)")
-	app.chkExp = addMod(142, idChkExp, "Опыт отряда в бою",
+	rsDesc := "Прописывает запуск в app.ini, включает тени ландшафта и отдаление камеры (если рядом red_sands.zip — ставит мод)"
+	if packPath != "" {
+		rsDesc = "Ставит мод из " + filepath.Base(packPath) + ", прописывает запуск в app.ini, тени ландшафта и отдаление камеры"
+	}
+	app.chkRedSands = addMod(94, idChkRedSands, "Красные пески (адаптация под Steam + камера и тени)", rsDesc)
+	app.chkUpgrade = addMod(140, idChkUpgrade, "Улучшения предметов",
+		"Показывает бонусы следующего уровня улучшения в подсказке предмета (все кампании, только Lua)")
+	app.chkExp = addMod(186, idChkExp, "Опыт отряда в бою",
 		"Точный расчёт опыта отряда и Дракончика при наведении в бою (Красные пески, только Lua)")
-	app.chkShops = addMod(188, idChkShops, "Магазины на карте острова",
+	app.chkShops = addMod(232, idChkShops, "Магазины на карте острова",
 		"Показывает ассортимент в подсказках зданий на карте, обновляется после сохранения (Lua + d3d9.dll)")
-	app.chkBorder = addMod(234, idChkBorder, "Полноэкранный режим без рамок (Borderless)",
+	app.chkBorder = addMod(278, idChkBorder, "Полноэкранный режим без рамок (Borderless)",
 		"Окно на весь экран без рамок, быстрый Alt+Tab, ставит ~windowed 1 в game.ini (d3d9.dll)")
 
-	hintLbl := app.createCtrl(0, "STATIC", "Бэкап оригиналов создаётся автоматически в kbtweak_backup. Повторный запуск после обновления Steam безопасен.", 0, 16, 292, 588, 18, 0, app.fontNormal)
+	hintLbl := app.createCtrl(0, "STATIC", "Бэкап оригиналов создаётся автоматически в kbtweak_backup. Повторный запуск после обновы Steam безопасен.", 0, 16, 338, 608, 18, 0, app.fontNormal)
 	app.dimLabels[hintLbl] = true
 
 	// Action buttons
-	app.btnApply = app.createCtrl(0, "BUTTON", "Применить", wsTabStop|bsDefPushButton, 16, 318, 150, 30, idBtnApply, app.fontBold)
-	app.btnCheck = app.createCtrl(0, "BUTTON", "Проверить", wsTabStop|bsPushButton, 176, 318, 115, 30, idBtnCheck, app.fontNormal)
-	app.btnUninst = app.createCtrl(0, "BUTTON", "Откатить всё", wsTabStop|bsPushButton, 474, 318, 130, 30, idBtnUninstall, app.fontNormal)
+	app.btnApply = app.createCtrl(0, "BUTTON", "Применить", wsTabStop|bsDefPushButton, 16, 364, 150, 30, idBtnApply, app.fontBold)
+	app.btnCheck = app.createCtrl(0, "BUTTON", "Проверить", wsTabStop|bsPushButton, 176, 364, 115, 30, idBtnCheck, app.fontNormal)
+	app.btnUninst = app.createCtrl(0, "BUTTON", "Откатить всё", wsTabStop|bsPushButton, 494, 364, 130, 30, idBtnUninstall, app.fontNormal)
 
 	// Log output
-	app.edLog = app.createCtrl(wsExClientEdg, "EDIT", "", wsVScroll|esMultiline|esReadOnly|esAutoVScroll, 16, 358, 588, 148, idEditLog, app.fontMono)
+	app.edLog = app.createCtrl(wsExClientEdg, "EDIT", "", wsVScroll|esMultiline|esReadOnly|esAutoVScroll, 16, 404, 608, 152, idEditLog, app.fontMono)
 
 	app.refreshGameState(true)
 	app.appendLogUI("Выберите нужные модули и нажмите «Применить», либо «Проверить» для диагностики.\r\n")

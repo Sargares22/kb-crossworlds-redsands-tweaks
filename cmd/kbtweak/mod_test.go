@@ -213,6 +213,81 @@ func TestBorderlessIniAndProxyOwnership(t *testing.T) {
 	if !bytes.Equal(got, foreign) {
 		t.Fatalf("third-party d3d9.dll was modified!")
 	}
+
+	// End-to-end fresh install from red_sands.zip + adaptation + clean rollback in TempDir
+	t.Run("RedSandsFreshInstallAndRollback", func(t *testing.T) {
+		root := t.TempDir()
+		fakeGame := filepath.Join(root, "game")
+		os.MkdirAll(filepath.Join(fakeGame, "data"), 0o755)
+		os.WriteFile(filepath.Join(fakeGame, "kb.exe"), []byte("MZ"), 0o644)
+		origApp := "sets ~language \"rus\"\r\nsets ~session \"addon\"\r\nsets ~sessionadd \"\"\r\n"
+		origDef := "setf ~r_shadowmap_landscape 0\r\n"
+		os.WriteFile(filepath.Join(fakeGame, "data", "app.ini"), []byte(origApp), 0o644)
+		os.WriteFile(filepath.Join(fakeGame, "data", "default.ini"), []byte(origDef), 0o644)
+
+		// Build a minimal valid red_sands.zip containing a mini red_sands_ses.kfs (with config/camera.txt) + textures.sub
+		var miniKfs bytes.Buffer
+		zwKfs := zip.NewWriter(&miniKfs)
+		fw, _ := zwKfs.Create("config/camera.txt")
+		fw.Write([]byte("DIST=18             //23\r\nDIST_MIN=5\r\nDIST_MAX=18         //36\r\n"))
+		zwKfs.Close()
+
+		packZip := filepath.Join(root, "red_sands.zip")
+		pf, err := os.Create(packZip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(pf)
+		w1, _ := zw.Create("sessions/red_sands/red_sands_ses.kfs")
+		w1.Write(miniKfs.Bytes())
+		w2, _ := zw.Create("data/mods/textures.sub")
+		w2.Write([]byte("@HEAD alpha\r\n"))
+		zw.Close()
+		pf.Close()
+
+		noop := func(string) {}
+		if err := installRedSandsPack(fakeGame, filepath.Join(fakeGame, "kbtweak_backup"), packZip, noop); err != nil {
+			t.Fatalf("installRedSandsPack: %v", err)
+		}
+		if !isRedSandsFilesPresent(fakeGame) {
+			t.Fatalf("expected red_sands_ses.kfs unpacked")
+		}
+		if _, err := os.Stat(filepath.Join(fakeGame, "data", "mods", "textures.sub")); err != nil {
+			t.Fatalf("expected textures.sub unpacked: %v", err)
+		}
+
+		// Patch app.ini, default.ini, camera.txt
+		for _, tc := range []struct {
+			tgt target
+			p   patchFunc
+			u   patchFunc
+		}{
+			{redSandsAppIniTarget, patchAppIni, unpatchAppIni},
+			{redSandsDefaultIniTarget, patchDefaultIni, unpatchDefaultIni},
+			{redSandsCameraTarget, patchRedSandsCamera, unpatchRedSandsCamera},
+		} {
+			st, err := applyTarget(fakeGame, filepath.Join(fakeGame, "kbtweak_backup"), tc.tgt, false, tc.p, "ok", "noop", "")
+			if err != nil || st != "ok" {
+				t.Fatalf("patch %s: st=%q err=%v", tc.tgt.name, st, err)
+			}
+			st2, err := applyTarget(fakeGame, filepath.Join(fakeGame, "kbtweak_backup"), tc.tgt, false, tc.p, "ok", "noop", "")
+			if err != nil || st2 != "noop" {
+				t.Fatalf("idempotent patch %s: st=%q err=%v", tc.tgt.name, st2, err)
+			}
+			st3, err := applyTarget(fakeGame, filepath.Join(fakeGame, "kbtweak_backup"), tc.tgt, false, tc.u, "un", "noop", "")
+			if err != nil || st3 != "un" {
+				t.Fatalf("unpatch %s: st=%q err=%v", tc.tgt.name, st3, err)
+			}
+		}
+		gotApp, _ := os.ReadFile(filepath.Join(fakeGame, "data", "app.ini"))
+		if string(gotApp) != origApp {
+			t.Fatalf("app.ini not restored: %q", string(gotApp))
+		}
+		gotDef, _ := os.ReadFile(filepath.Join(fakeGame, "data", "default.ini"))
+		if string(gotDef) != origDef {
+			t.Fatalf("default.ini not restored: %q", string(gotDef))
+		}
+	})
 }
 
 // TestAllModulesRoundTrip runs unpatch -> patch -> idempotent -> unpatch -> idempotent unpatch
@@ -236,6 +311,7 @@ func TestAllModulesRoundTrip(t *testing.T) {
 		patch   patchFunc
 		unpatch patchFunc
 	}{
+		{"redsands/camera", rsKfs, "config/camera.txt", patchRedSandsCamera, unpatchRedSandsCamera},
 		{"upgrade/red_sands", rsKfs, "scripts/items_hint.lua", patchUpgradeLua, unpatchUpgradeLua},
 		{"upgrade/addon", addonKfs, "items_hint.lua", patchUpgradeLua, unpatchUpgradeLua},
 		{"shops/lua", rsKfs, "scripts/items_hint.lua", patchShopLua, unpatchShopLua},

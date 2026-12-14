@@ -1,10 +1,11 @@
-// kbtweak: modular QoL installer for King's Bounty: Crossworlds.
+// kbtweak: modular installer for Red Sands (Steam adaptation) + QoL tweaks
+// for King's Bounty: Crossworlds.
 //
 // Double-click (no flags): opens the native Windows GUI installer with module checkboxes.
 // CLI usage:
-//   kbtweak -check [-game DIR]
-//   kbtweak -apply [-only upgrade,exp,shops,borderless] [-game DIR] [-backup DIR]
-//   kbtweak -uninstall [-game DIR] [-backup DIR]
+//   kbtweak -check [-game DIR] [-pack red_sands.zip]
+//   kbtweak -apply [-only redsands,upgrade,exp,shops,borderless] [-game DIR] [-pack red_sands.zip]
+//   kbtweak -uninstall [-game DIR]
 package main
 
 import (
@@ -27,7 +28,6 @@ func attachParentConsoleIfNeeded() {
 	const attachParentProcess = ^uintptr(0)
 	h, _, _ := procGetStdHandle.Call(stdOutputHandle)
 	if h != 0 && h != ^uintptr(0) {
-		// Stdout is already valid (e.g. redirected/piped by PowerShell or CI)
 		return
 	}
 	if r, _, _ := procAttachConsole.Call(attachParentProcess); r != 0 {
@@ -38,12 +38,13 @@ func attachParentConsoleIfNeeded() {
 	}
 }
 
-func parseSelection(only string, hasRedSands bool) (Selection, error) {
+func parseSelection(only string, canRedSands bool) (Selection, error) {
 	only = strings.TrimSpace(strings.ToLower(only))
 	if only == "" || only == "all" {
 		return Selection{
+			RedSands:   canRedSands,
 			Upgrade:    true,
-			CombatExp:  hasRedSands,
+			CombatExp:  canRedSands,
 			Shops:      true,
 			Borderless: true,
 		}, nil
@@ -53,6 +54,8 @@ func parseSelection(only string, hasRedSands bool) (Selection, error) {
 		p := strings.TrimSpace(part)
 		switch p {
 		case "":
+		case "redsands", "red_sands", "rs":
+			sel.RedSands = true
 		case "upgrade", "upgrades":
 			sel.Upgrade = true
 		case "exp", "combat_exp":
@@ -62,7 +65,7 @@ func parseSelection(only string, hasRedSands bool) (Selection, error) {
 		case "borderless", "windowed":
 			sel.Borderless = true
 		default:
-			return Selection{}, fmt.Errorf("неизвестный модуль %q (допустимо: upgrade, exp, shops, borderless, all)", p)
+			return Selection{}, fmt.Errorf("неизвестный модуль %q (допустимо: redsands, upgrade, exp, shops, borderless, all)", p)
 		}
 	}
 	return sel, nil
@@ -71,19 +74,21 @@ func parseSelection(only string, hasRedSands bool) (Selection, error) {
 func main() {
 	game := flag.String("game", "", "папка игры (по умолчанию определяется автоматически)")
 	backup := flag.String("backup", "", "папка резервных копий (по умолчанию <game>\\kbtweak_backup)")
+	pack := flag.String("pack", "", "путь к архиву red_sands.zip (по умолчанию ищется рядом с kbtweak.exe)")
 	check := flag.Bool("check", false, "проверить статус без изменений (CLI)")
 	apply := flag.Bool("apply", false, "применить выбранные модули (CLI)")
-	uninstall := flag.Bool("uninstall", false, "удалить все модули KBTweaks (CLI)")
-	only := flag.String("only", "all", "список модулей для -apply: upgrade,exp,shops,borderless или all")
+	uninstall := flag.Bool("uninstall", false, "удалить все модули и отключить Красные пески (CLI)")
+	only := flag.String("only", "all", "список модулей для -apply: redsands,upgrade,exp,shops,borderless или all")
 	flag.Parse()
 
 	gameDir := *game
 	if gameDir == "" {
 		gameDir = kbdata.DetectGameDir()
 	}
+	packPath := findRedSandsPack(*pack)
 
 	if !*check && !*apply && !*uninstall {
-		os.Exit(runGUI(gameDir, *backup))
+		os.Exit(runGUI(gameDir, *backup, packPath))
 	}
 
 	attachParentConsoleIfNeeded()
@@ -91,7 +96,7 @@ func main() {
 
 	switch {
 	case *check:
-		if !RunCheck(gameDir, logFn) {
+		if !RunCheck(gameDir, packPath, logFn) {
 			os.Exit(1)
 		}
 	case *uninstall:
@@ -100,12 +105,12 @@ func main() {
 		}
 	case *apply:
 		_, hasRS := DetectCampaigns(gameDir)
-		sel, err := parseSelection(*only, hasRS)
+		sel, err := parseSelection(*only, hasRS || packPath != "")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ОШИБКА:", err)
 			os.Exit(2)
 		}
-		if !RunApply(gameDir, *backup, sel, logFn) {
+		if !RunApply(gameDir, *backup, packPath, sel, logFn) {
 			os.Exit(1)
 		}
 	}

@@ -12,6 +12,7 @@ import (
 
 // Selection specifies which KBTweaks modules should be enabled.
 type Selection struct {
+	RedSands   bool
 	Upgrade    bool
 	CombatExp  bool
 	Shops      bool
@@ -51,7 +52,7 @@ func DetectCampaigns(gameDir string) (campaigns []string, hasRedSands bool) {
 // Returns (installed, anyInstalled).
 func DetectInstalled(gameDir string) (Selection, bool) {
 	var sel Selection
-	// Upgrade: check first available items_hint.lua
+	sel.RedSands = isRedSandsAdapted(gameDir)
 	for _, t := range upgradeTargets {
 		if b, err := readTarget(gameDir, t); err == nil {
 			if bytes.Contains(b, []byte(upgradeMarker)) {
@@ -60,13 +61,11 @@ func DetectInstalled(gameDir string) (Selection, bool) {
 			break
 		}
 	}
-	// CombatExp: check Red Sands exp_system.lua
 	if b, err := readTarget(gameDir, combatExpSysTarget); err == nil {
 		if bytes.Contains(b, []byte(combatExpPrefix)) {
 			sel.CombatExp = true
 		}
 	}
-	// Shops: check items_hint.lua OR kbshops.exe
 	for _, t := range upgradeTargets {
 		if b, err := readTarget(gameDir, t); err == nil {
 			if bytes.Contains(b, []byte("-- kbtweak:shops")) {
@@ -75,15 +74,14 @@ func DetectInstalled(gameDir string) (Selection, bool) {
 			break
 		}
 	}
-	// Borderless: check d3d9.dll + kbtweak.ini
 	sel.Borderless = isBorderlessInstalled(gameDir)
 
-	any := sel.Upgrade || sel.CombatExp || sel.Shops || sel.Borderless
+	any := sel.RedSands || sel.Upgrade || sel.CombatExp || sel.Shops || sel.Borderless
 	return sel, any
 }
 
-// RunCheck inspects all 4 modules without modifying anything.
-func RunCheck(gameDir string, logFn func(string)) bool {
+// RunCheck inspects all 5 modules without modifying anything.
+func RunCheck(gameDir, packPath string, logFn func(string)) bool {
 	if !kbdata.IsGameDir(gameDir) {
 		logFn("ОШИБКА: в указанной папке не найден kb.exe")
 		return false
@@ -97,6 +95,19 @@ func RunCheck(gameDir string, logFn func(string)) bool {
 		}
 		logFn(fmt.Sprintf("%-14s %-32s %s", label, t.name, st))
 	}
+
+	// 0. Red Sands pack & adaptation
+	rsState := "нет файлов мода"
+	if isRedSandsFilesPresent(gameDir) {
+		rsState = "файлы установлены"
+	} else if packPath != "" {
+		rsState = "можно установить из " + filepath.Base(packPath)
+	}
+	logFn(fmt.Sprintf("%-14s %-32s %s", "Красные пески", "sessions/red_sands", rsState))
+	run("Красные пески", redSandsAppIniTarget, patchAppIni)
+	run("Красные пески", redSandsDefaultIniTarget, patchDefaultIni)
+	run("Красные пески", redSandsCameraTarget, patchRedSandsCamera)
+
 	for _, t := range upgradeTargets {
 		run("улучшения", t, patchUpgradeLua)
 	}
@@ -118,7 +129,6 @@ func RunCheck(gameDir string, logFn func(string)) bool {
 	run("опыт в бою", combatExpMassTarget, patchCombatExpMassHint)
 	run("опыт в бою", combatExpLngTarget, patchCombatExpLng)
 
-	// Proxy DLL / Borderless status
 	dllStatus := "не стоит"
 	if b, err := os.ReadFile(filepath.Join(gameDir, "d3d9.dll")); err == nil {
 		if isOurProxyDLL(b) {
@@ -138,7 +148,7 @@ func RunCheck(gameDir string, logFn func(string)) bool {
 }
 
 // RunApply enables checked modules and cleanly disables unchecked modules.
-func RunApply(gameDir, backupDir string, sel Selection, logFn func(string)) bool {
+func RunApply(gameDir, backupDir, packPath string, sel Selection, logFn func(string)) bool {
 	if !kbdata.IsGameDir(gameDir) {
 		logFn("ОШИБКА: в указанной папке не найден kb.exe")
 		return false
@@ -168,12 +178,30 @@ func RunApply(gameDir, backupDir string, sel Selection, logFn func(string)) bool
 		logFn(fmt.Sprintf("%-14s %-32s %s", label, t.name, st))
 	}
 
+	// 0. Red Sands (unpack red_sands.zip first if needed, then adapt app.ini / default.ini / camera)
+	if sel.RedSands {
+		if packPath != "" {
+			if err := installRedSandsPack(gameDir, backupDir, packPath, logFn); err != nil {
+				ok = false
+				logFn("Красные пески  ОШИБКА: " + err.Error())
+			}
+		} else if !isRedSandsFilesPresent(gameDir) {
+			ok = false
+			logFn("Красные пески  ОШИБКА: файлы мода не найдены и рядом нет red_sands.zip")
+		}
+	}
+	if !sel.RedSands || isRedSandsFilesPresent(gameDir) {
+		applyOrRemove("Красные пески", sel.RedSands, redSandsAppIniTarget, patchAppIni, unpatchAppIni)
+		applyOrRemove("Красные пески", sel.RedSands, redSandsDefaultIniTarget, patchDefaultIni, unpatchDefaultIni)
+		applyOrRemove("Красные пески", sel.RedSands, redSandsCameraTarget, patchRedSandsCamera, unpatchRedSandsCamera)
+	}
+
 	// 1. Item upgrades
 	for _, t := range upgradeTargets {
 		applyOrRemove("улучшения", sel.Upgrade, t, patchUpgradeLua, unpatchUpgradeLua)
 	}
 
-	// 2. Shops (deploy kbshops.exe first when enabling so kbshops_data.lua exists for missing hints)
+	// 2. Shops
 	if sel.Shops {
 		if err := deployKBShops(gameDir, logFn); err != nil {
 			ok = false
@@ -230,7 +258,6 @@ func RunApply(gameDir, backupDir string, sel Selection, logFn func(string)) bool
 		}
 		logFn(fmt.Sprintf("%-14s %-32s %s", "без рамок", "game.ini", st))
 	} else if prevBorderless {
-		// Only reset ~windowed 0 if borderless was previously enabled by KBTweaks
 		st, err := setGameIniWindowed(kbdata.GameIniPath(), backupDir, false)
 		if err != nil {
 			ok = false
@@ -265,8 +292,7 @@ func RunUninstall(gameDir, backupDir string, logFn func(string)) bool {
 	if backupDir == "" {
 		backupDir = defaultBackupDir(gameDir)
 	}
-	ok := RunApply(gameDir, backupDir, Selection{}, logFn)
-	// Ensure ~windowed 0 is restored even if d3d9.dll was already removed manually.
+	ok := RunApply(gameDir, backupDir, "", Selection{}, logFn)
 	if st, err := setGameIniWindowed(kbdata.GameIniPath(), backupDir, false); err == nil && !strings.HasPrefix(st, "уже") {
 		logFn(fmt.Sprintf("%-14s %-32s %s", "без рамок", "game.ini", st))
 	}
