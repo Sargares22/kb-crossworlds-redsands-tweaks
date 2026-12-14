@@ -17,8 +17,8 @@ import (
 
 const (
 	combatExpPrefix    = "-- kbtweak:combat_exp"
-	combatExpMarker    = "-- kbtweak:combat_exp v3"
-	combatExpWrapMark  = "-- kbtweak:combat_exp:wrappers v3"
+	combatExpMarker    = "-- kbtweak:combat_exp v4"
+	combatExpWrapMark  = "-- kbtweak:combat_exp:wrappers v4"
 	combatExpHookStart = "-- kbtweak:combat_exp:hook"
 	combatExpHookEnd   = "-- /kbtweak:combat_exp:hook"
 )
@@ -42,7 +42,7 @@ var (
 )
 
 const combatExpLua = `
--- kbtweak:combat_exp v3
+-- kbtweak:combat_exp v4
 -- Read-only unit/pet/spell XP preview for combat hover tooltips in Red Sands.
 -- Compatible with Lua 5.0.2 (no length operator, no modulo, no vararg,
 -- and never passes a 0-return C call directly to tonumber).
@@ -206,24 +206,50 @@ function kbexp_on_preview(damage, attacker, receiver, minmax, src_tag)
   kbexp_last_err = nil
 end
 
-function kbexp_calc_gain(attacker, cdmg, tars, tars_avail, expa_lvl_limit, expa_bonus_prev)
+kbexp_base_set = nil
+function kbexp_in_base_list(name)
+  if name == nil or name == "" then return false end
+  if kbexp_base_set == nil then
+    local list = Game.Config("chp_expa/types/base/list")
+    if list == nil or list == "" then return true end
+    local s = {}
+    local cnt = kbexp_num(text_par_count(list), 0)
+    for ln = 1, cnt do
+      local item = text_dec(list, ln)
+      if item ~= nil and item ~= "" then s[item] = true end
+    end
+    kbexp_base_set = s
+  end
+  return kbexp_base_set[name] == true
+end
+
+function kbexp_calc_gain(attacker, cdmg, tars, tars_avail, expa_lvl_limit, expa_bonus_prev, via_subturn)
   local hcls = Game.HSP_class()
   local expa_koeff = kbexp_num(Game.Config("chp_expa/params/hc_koeff_" .. tostring(hcls)), 0) / 100
   local round = kbexp_num(Logic.hero_lu_var("rounds"), 1)
   local r1 = kbexp_num(Game.Config("chp_expa/params/round_koeff_1"), 7)
   local r2 = kbexp_num(Game.Config("chp_expa/params/round_koeff_2"), 15)
-  local skill_bonus = kbexp_safe_num(skill_power2, "learning", 3, 0)
-  local hero_lead = kbexp_safe_num(hero_item_count2, "leadership", nil, 1)
-  local actor_lead = kbexp_num(Attack.act_size(attacker), 0) * kbexp_num(Attack.act_leadership(attacker), 0)
-  local lead_k = 1
-  if actor_lead > 0 then
-    local k_max = kbexp_num(Game.Config("chp_expa/params/attacker_hero_lead_k_max"), 2.0)
-    local k_min = kbexp_num(Game.Config("chp_expa/params/attacker_hero_lead_k_min"), 0.7)
-    lead_k = hero_lead / actor_lead
-    if lead_k > k_max then
-      lead_k = k_max
-    elseif lead_k < k_min then
-      lead_k = k_min
+  local k_max = kbexp_num(Game.Config("chp_expa/params/attacker_hero_lead_k_max"), 2.0)
+  local k_min = kbexp_num(Game.Config("chp_expa/params/attacker_hero_lead_k_min"), 0.7)
+  local skill_bonus = 0
+  local lead_k = k_min
+  -- In Red Sands, damaging attacks are awarded inside expirience_handler's subturn_modificators
+  -- (common_subturn_refresh), where unit 0 is the neutral pawn expirience_handler (belligerent=0).
+  -- Because hero_item_count2 and skill_power2 both check Attack.act_belligerent() ~= 1,
+  -- Red Sands always gets skill_bonus=0 and hero_lead=0 -> lead_k=k_min for subturn attacks.
+  -- Direct ability calls (heal/repair/respawn) run during the unit's own turn (belligerent=1).
+  if not via_subturn then
+    skill_bonus = kbexp_safe_num(skill_power2, "learning", 3, 0)
+    local hero_lead = kbexp_safe_num(hero_item_count2, "leadership", nil, 1)
+    local actor_lead = kbexp_num(Attack.act_size(attacker), 0) * kbexp_num(Attack.act_leadership(attacker), 0)
+    lead_k = 1
+    if actor_lead > 0 then
+      lead_k = hero_lead / actor_lead
+      if lead_k > k_max then
+        lead_k = k_max
+      elseif lead_k < k_min then
+        lead_k = k_min
+      end
     end
   end
   local diff_idx = kbexp_num(Game.HSP_difficulty(), 0) + 1
@@ -296,6 +322,7 @@ function kbexp_unit_state(u)
   if kbexp_num(Attack.act_totalhp(u), 0) <= 0 then return nil end
   if Attack.act_feature(u, "pawn,boss") then return nil end
   if Attack.act_name(u) == "pet" then return nil end
+  if not kbexp_in_base_list(name_solver(u)) then return nil end
 
   local levels_str = Game.Config("chp_expa_levels")
   local limits_str = Game.Config("chp_expa_limits")
@@ -426,8 +453,8 @@ function kbexp_combat_hint(min_dmg, max_dmg, no_leading_br, hint_unit)
   local prev_tars = kbexp_num(raw_tars, 0)
   local prev_bonus = kbexp_num(raw_bonus, 0)
 
-  local g1, capped1 = kbexp_calc_gain(u, prev_cdmg + cdmg1, prev_tars + tars1, tars_avail, st.limit, prev_bonus)
-  local g2, capped2 = kbexp_calc_gain(u, prev_cdmg + cdmg2, prev_tars + tars2, tars_avail, st.limit, prev_bonus)
+  local g1, capped1 = kbexp_calc_gain(u, prev_cdmg + cdmg1, prev_tars + tars1, tars_avail, st.limit, prev_bonus, true)
+  local g2, capped2 = kbexp_calc_gain(u, prev_cdmg + cdmg2, prev_tars + tars2, tars_avail, st.limit, prev_bonus, true)
 
   return kbexp_format_unit_xp(u, g1, g2, capped1 and capped2, st.expa, st.rank, st.cur_max, st.abs_max, br)
 end
@@ -454,7 +481,7 @@ function kbexp_heal_hint(target, heal_val, mult, existing_res)
   local param = kbexp_num(base_f, 0) * kbexp_num(mult, 1)
   local raw_bonus = Attack.val_restore(0, "expa_bonus")
   local prev_bonus = kbexp_num(raw_bonus, 0)
-  local g, capped = kbexp_calc_gain(0, param, 1, 1, st.limit, prev_bonus)
+  local g, capped = kbexp_calc_gain(0, param, 1, 1, st.limit, prev_bonus, false)
   return kbexp_format_unit_xp(0, g, g, capped, st.expa, st.rank, st.cur_max, st.abs_max, br)
 end
 
@@ -523,7 +550,7 @@ end
 `
 
 const combatLogWrappers = `
--- kbtweak:combat_exp:wrappers v3
+-- kbtweak:combat_exp:wrappers v4
 if kbexp_wrap_installed == nil then
   kbexp_wrap_installed = true
 

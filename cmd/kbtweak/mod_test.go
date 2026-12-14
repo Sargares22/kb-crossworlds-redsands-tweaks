@@ -427,6 +427,7 @@ func TestCombatExpRuntimeAccuracy(t *testing.T) {
 		["chp_expa/params/expa_multy_stack_penalty"] = "0.7",
 		["chp_expa/params/expa_heal_koeff"] = "20",
 		["chp_expa/params/healer_bonus"] = "10",
+		["chp_expa/types/base/list"] = "swordsman,kingthorn,priest2,skeleton,goblin",
 		["arenacommon/exptable"] = "30,70,130,220,350,520,750,1050,1450,1950",
 		["difficulty_k/spexp"] = "1.0|1.0|1.2|1.4",
 		["exp_from_lead_k"] = "0.01",
@@ -487,6 +488,7 @@ func TestCombatExpRuntimeAccuracy(t *testing.T) {
 	end
 
 	function skill_power2(name, p)
+		if Attack.act_belligerent() ~= 1 then return 0 end
 		if name == "learning" then return mock_state.learning_bonus end
 		if name == "accuracy" then return 10 end
 		if name == "resurrection" then return 20 end
@@ -494,6 +496,7 @@ func TestCombatExpRuntimeAccuracy(t *testing.T) {
 	end
 	function hero_item_count(name) return mock_state.lu_items[name] or 0 end
 	function hero_item_count2(name)
+		if Attack.act_belligerent() ~= 1 then return 0 end
 		if name == "leadership" then return mock_state.hero_lead end
 		return mock_state.lu_items[name] or 0
 	end
@@ -557,7 +560,11 @@ func TestCombatExpRuntimeAccuracy(t *testing.T) {
 			if bel ~= nil then return x.bel == bel end
 			return x.human
 		end,
-		act_belligerent = function(u) local x = mock_state.units[u]; return x and x.bel or 1 end,
+		act_belligerent = function(u)
+			if u == nil then u = 0 end
+			local x = mock_state.units[u]
+			return x and x.bel or 0
+		end,
 		act_temporary = function(u) local x = mock_state.units[u]; return x ~= nil and x.temp == true end,
 		act_is_spell = function(u, sp) local x = mock_state.units[u]; return x ~= nil and x.spells ~= nil and x.spells[sp] == true end,
 		act_feature = function(u, f)
@@ -638,30 +645,69 @@ func TestCombatExpRuntimeAccuracy(t *testing.T) {
 		}
 	}
 
-	runLua("melee_and_readonly", `
+	runLua("melee_and_subturn_exact_match", `
 		mock_state.units = {
 			[0] = { id = 101, name = "swordsman", race = "human", human = true, bel = 1, level = 2, size = 10, lead = 120, totalhp = 500 },
 			[1] = { id = 101, name = "swordsman", race = "human", human = true, bel = 1, level = 2, size = 10, lead = 120, totalhp = 500 },
-			[2] = { id = 201, name = "skeleton", race = "undead", human = false, bel = 2, level = 3, size = 30, lead = 60, totalhp = 150 },
+			[2] = { id = 201, name = "skeleton", race = "undead", human = false, bel = 2, level = 3, size = 30, lead = 60, totalhp = 400 },
 		}
 		mock_state.gv["swordsman_expa_string"] = "62,1,0,0,0,0,0,0,0,0,0,0"
 		mock_state.vals = {}
 		mock_writes = 0
-		expirienced_posthit(40, 0, 1, 2, 1, nil, false)
-		expirienced_posthit(200, 0, 1, 2, 2, nil, false)
+		expirienced_posthit(80, 0, 1, 2, 1, nil, false)
+		expirienced_posthit(260, 0, 1, 2, 2, nil, false)
 		local hint = gen_combat_hint(1)
 		assert(mock_writes == 0, "preview mutated state!")
 
+		-- Real Red Sands runs calc_expa_handler inside expirience_handler's subturn_modificators (unit 0 is neutral bel=0!)
+		local saved0 = mock_state.units[0]
+		mock_state.units[0] = { id = 999, name = "expirience_handler", human = false, bel = 0, pawn = true }
 		mock_state.vals = {}
-		expirienced_posthit(40, 0, 1, 2, 0, nil, false)
-		calc_expa_handler(0)
-		local rmin = Attack.val_restore(0, "expa_bonus") or 0
+		expirienced_posthit(80, 0, 1, 2, 0, nil, false)
+		calc_expa_handler(1)
+		local rmin = Attack.val_restore(1, "expa_bonus") or 0
 		mock_state.vals = {}
-		expirienced_posthit(200, 0, 1, 2, 0, nil, false)
-		calc_expa_handler(0)
-		local rmax = Attack.val_restore(0, "expa_bonus") or 0
+		expirienced_posthit(260, 0, 1, 2, 0, nil, false)
+		calc_expa_handler(1)
+		local rmax = Attack.val_restore(1, "expa_bonus") or 0
+		mock_state.units[0] = saved0
+
 		local want = (rmin == rmax) and ("+" .. rmin) or ("+" .. rmin .. "-" .. rmax)
-		assert(string.find(hint, "<label=kbexp_unit> " .. want .. " (62/100,", 1, true) ~= nil, "melee mismatch: " .. hint)
+		assert(string.find(hint, "<label=kbexp_unit> " .. want .. " (62/100,", 1, true) ~= nil, "subturn melee mismatch: hint=" .. hint .. " want=" .. want)
+	`)
+
+	runLua("kingthorn_screenshot_regression_and_familiar_filter", `
+		-- Reproduces live screenshot: King Thorn (lvl 4, rank 4, 563/1000) shooting Goblins (lvl 1) for 83-124 dmg
+		-- on Warrior + Impossible (1.57), army_k=1.0 -> real Red Sands awards +5 (NOT +8-12!).
+		mock_state.hero_class = 0
+		mock_state.difficulty = 3
+		hero_enemy_army_k = 1.0
+		mock_state.atk_class = "throw"
+		mock_state.dist = 4
+		mock_state.units = {
+			[0] = { id = 110, name = "kingthorn", race = "neutral", human = true, bel = 1, level = 4, size = 3, lead = 380, totalhp = 1080 },
+			[1] = { id = 110, name = "kingthorn", race = "neutral", human = true, bel = 1, level = 4, size = 3, lead = 380, totalhp = 1080 },
+			[2] = { id = 210, name = "goblin", race = "orc", human = false, bel = 2, level = 1, size = 20, lead = 40, totalhp = 500 },
+		}
+		mock_state.gv["kingthorn_expa_string"] = "563,4,0,0,0,0,0,0,0,0,0,0"
+		mock_state.vals = {}
+		mock_writes = 0
+		expirienced_posthit(83, 0, 1, 2, 1, nil, false)
+		expirienced_posthit(124, 0, 1, 2, 2, nil, false)
+		local hint = gen_combat_hint(1)
+		assert(mock_writes == 0, "kingthorn preview mutated state!")
+		assert(string.find(hint, "<label=kbexp_unit> +5 (563/1000, <label=kbexp_lvl> 4)</color>", 1, true) ~= nil, "kingthorn regression failed: " .. hint)
+
+		-- Verify against real calc_expa_handler under expirience_handler (bel=0) for actual hit 87 dmg
+		mock_state.units[0] = { id = 999, name = "expirience_handler", human = false, bel = 0, pawn = true }
+		mock_state.vals = {}
+		expirienced_posthit(87, 0, 1, 2, 0, nil, false)
+		calc_expa_handler(1)
+		assert(Attack.val_restore(1, "expa_bonus") == 5, "real kingthorn hit should award 5")
+
+		-- Non-base unit (Asmadeo familiar_beh) must NOT display fake unit XP
+		mock_state.units[0] = { id = 120, name = "familiar_beh", race = "neutral", human = true, bel = 1, level = 5, size = 1, lead = 500, totalhp = 1000 }
+		assert(kbexp_combat_hint(100, 150) == "", "familiar_beh must be excluded from exp_system preview")
 	`)
 
 	runLua("pet_and_heal_and_magic", `
