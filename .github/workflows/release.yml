@@ -22,6 +22,7 @@ jobs:
           go-version: '1.24'
 
       - name: Setup 32-bit & 64-bit MinGW (MSYS2)
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW32
@@ -33,15 +34,21 @@ jobs:
       - name: Build d3d9.dll, kbshops.exe, and kbtweak.exe
         shell: pwsh
         run: |
+          $msys = "${{ steps.msys2.outputs.msys2-location }}"
+          $env:PATH = "$(Join-Path $msys 'mingw32\bin');$(Join-Path $msys 'mingw64\bin');$env:PATH"
+          $gcc32 = Join-Path $msys "mingw32\bin\gcc.exe"
+          $windres = Join-Path $msys "mingw64\bin\windres.exe"
+          if (-not (Test-Path $gcc32)) { throw "gcc.exe not found at $gcc32" }
+          if (-not (Test-Path $windres)) { throw "windres.exe not found at $windres" }
           New-Item -ItemType Directory -Force cmd\kbtweak\assets | Out-Null
           New-Item -ItemType Directory -Force dist | Out-Null
-          & "C:\msys64\mingw32\bin\gcc.exe" -O2 -Wall -Wextra -shared `
+          & $gcc32 -O2 -Wall -Wextra -shared `
             -o cmd\kbtweak\assets\d3d9.dll proxy\d3d9_proxy.c proxy\d3d9_proxy.def `
             -luser32 -lshell32 -lgdi32 -static-libgcc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -ldflags "-s -w" -o cmd\kbtweak\assets\kbshops.exe ./cmd/kbshops
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "C:\msys64\mingw64\bin\windres.exe" -I cmd\kbtweak\rsrc -O coff `
+          & $windres -I cmd\kbtweak\rsrc -O coff `
             -i cmd\kbtweak\rsrc\kbtweak.rc -o cmd\kbtweak\rsrc_windows_amd64.syso
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go vet ./...
