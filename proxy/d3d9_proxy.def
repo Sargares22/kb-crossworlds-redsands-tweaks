@@ -1,0 +1,16 @@
+EXPORTS
+    Direct3DCreate9=px_Direct3DCreate9 @1
+    Direct3DCreate9Ex=px_Direct3DCreate9Ex @2
+    D3DPERF_BeginEvent=px_D3DPERF_BeginEvent @3
+    D3DPERF_EndEvent=px_D3DPERF_EndEvent @4
+    D3DPERF_GetStatus=px_D3DPERF_GetStatus @5
+    D3DPERF_QueryRepeatFrame=px_D3DPERF_QueryRepeatFrame @6
+    D3DPERF_SetMarker=px_D3DPERF_SetMarker @7
+    D3DPERF_SetOptions=px_D3DPERF_SetOptions @8
+    D3DPERF_SetRegion=px_D3DPERF_SetRegion @9
+    Direct3DShaderValidatorCreate9=px_Direct3DShaderValidatorCreate9 @10
+    PSGPError=px_PSGPError @11
+    PSGPSampleTexture=px_PSGPSampleTexture @12
+    DebugSetLevel=px_DebugSetLevel @13
+    DebugSetMute=px_DebugSetMute @14
+    Direct3D9EnableMaximizedWindowedModeShim=px_Direct3D9EnableMaximizedWindowedModeShim @15

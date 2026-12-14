@@ -1,0 +1,66 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Setup 32-bit & 64-bit MinGW (MSYS2)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: false
+          install: >-
+            mingw-w64-i686-gcc
+            mingw-w64-x86_64-binutils
+
+      - name: Build d3d9.dll, kbshops.exe, and kbtweak.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force cmd\kbtweak\assets | Out-Null
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & "C:\msys64\mingw32\bin\gcc.exe" -O2 -Wall -Wextra -shared `
+            -o cmd\kbtweak\assets\d3d9.dll proxy\d3d9_proxy.c proxy\d3d9_proxy.def `
+            -luser32 -lshell32 -lgdi32 -static-libgcc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -ldflags "-s -w" -o cmd\kbtweak\assets\kbshops.exe ./cmd/kbshops
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "C:\msys64\mingw64\bin\windres.exe" -I cmd\kbtweak\rsrc -O coff `
+            -i cmd\kbtweak\rsrc\kbtweak.rc -o cmd\kbtweak\rsrc_windows_amd64.syso
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go vet ./...
+          go test -v ./...
+          go build -ldflags "-s -w -H=windowsgui" -o dist\kbtweak.exe ./cmd/kbtweak
+          Copy-Item cmd\kbtweak\assets\d3d9.dll dist\d3d9.dll
+          Copy-Item cmd\kbtweak\assets\kbshops.exe dist\kbshops.exe
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kbtweaks-windows
+          path: dist/*
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/kbtweak.exe
+            dist/d3d9.dll
+            dist/kbshops.exe

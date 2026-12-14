@@ -1,0 +1,7 @@
+/dist/
+*.exe
+*.dll
+*.syso
+*.log
+*.tmp
+!cmd/kbtweak/assets/.gitkeep
