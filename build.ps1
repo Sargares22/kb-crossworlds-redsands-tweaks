@@ -27,7 +27,7 @@ Write-Host "[1/4] Building 32-bit pass-through d3d9.dll..."
 & $gcc32 -O2 -Wall -Wextra -shared `
     -o "$root\cmd\kbtweak\assets\d3d9.dll" `
     "$root\proxy\d3d9_proxy.c" "$root\proxy\d3d9_proxy.def" `
-    -luser32 -lshell32 -lgdi32 -static-libgcc
+    -luser32 -lshell32 -lgdi32 -lole32 -static-libgcc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[2/4] Building kbshops.exe..."

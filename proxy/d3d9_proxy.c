@@ -4,12 +4,18 @@
 // Forwards all 15 d3d9.dll exports straight to System32\d3d9.dll and runs two
 // optional background helpers controlled by kbtweak.ini next to kb.exe:
 //   [kbtweak]
-//   borderless=1   ; strips window border/titlebar in windowed mode (~windowed 1)
+//   borderless=1   ; strips window border/titlebar in windowed mode (~windowed 1),
+//                  ; then brings the game window to the front once
 //   shops=1        ; runs kbshops.exe after each save to refresh map shop hints
 //   log=1          ; writes concise diagnostics to kbtweak.log
 #define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600 // QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION
+#endif
 #include <windows.h>
+#include <objbase.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -63,7 +69,107 @@ static BOOL CALLBACK bl_enum_cb(HWND hwnd, LPARAM lp) {
     return FALSE;
 }
 
-static void bl_apply(HWND hwnd, BOOL *logged) {
+// Registers the window with the taskbar. A window whose frame is stripped while it
+// sits inactive behind another window can end up without a taskbar button.
+static const GUID kb_CLSID_TaskbarList = {0x56FDF344, 0xFD6D, 0x11d0, {0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90}};
+static const GUID kb_IID_ITaskbarList = {0x56FDF342, 0xFD6D, 0x11d0, {0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90}};
+
+static void bl_taskbar(HWND hwnd) {
+    HRESULT hi = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(hi) && hi != RPC_E_CHANGED_MODE) {
+        logp("taskbar tab failed: CoInitializeEx 0x%08lx\n", (unsigned long)hi);
+        return;
+    }
+    ITaskbarList *tl = NULL;
+    HRESULT hr = CoCreateInstance(&kb_CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER,
+                                  &kb_IID_ITaskbarList, (void **)&tl);
+    if (SUCCEEDED(hr) && tl) {
+        hr = tl->lpVtbl->HrInit(tl);
+        if (SUCCEEDED(hr)) hr = tl->lpVtbl->AddTab(tl, hwnd);
+        tl->lpVtbl->Release(tl);
+    }
+    if (SUCCEEDED(hi)) CoUninitialize();
+    if (SUCCEEDED(hr)) logp("taskbar tab ok\n");
+    else logp("taskbar tab failed: 0x%08lx\n", (unsigned long)hr);
+}
+
+// Blinks the taskbar button until the user switches to the game. Used when the
+// game must not or cannot take the focus.
+static void bl_flash(HWND hwnd) {
+    FLASHWINFO fi;
+    memset(&fi, 0, sizeof fi);
+    fi.cbSize = sizeof fi;
+    fi.hwnd = hwnd;
+    fi.dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG;
+    FlashWindowEx(&fi);
+}
+
+// True when the foreground window belongs to the launch chain (Steam, its launcher
+// WorkshopModSync.exe, the desktop or taskbar) or to the game itself. Then the user
+// is waiting for the game, and taking the focus is what they expect.
+static BOOL bl_fg_is_launcher(HWND fg) {
+    if (!fg) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid == GetCurrentProcessId()) return TRUE;
+    HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!ph) return FALSE;
+    WCHAR path[MAX_PATH];
+    DWORD n = MAX_PATH;
+    BOOL ok = QueryFullProcessImageNameW(ph, 0, path, &n);
+    CloseHandle(ph);
+    if (!ok) return FALSE;
+    const WCHAR *name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    static const WCHAR *const allow[] = {
+        L"steam.exe", L"steamwebhelper.exe", L"WorkshopModSync.exe", L"explorer.exe",
+    };
+    for (size_t i = 0; i < sizeof allow / sizeof allow[0]; i++) {
+        if (_wcsicmp(name, allow[i]) != 0) continue;
+        if (_wcsicmp(name, L"explorer.exe") != 0) return TRUE;
+        // For explorer.exe only the desktop and the taskbar count, not a folder window.
+        WCHAR cls[64];
+        if (!GetClassNameW(fg, cls, 64)) return FALSE;
+        return _wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 ||
+               _wcsicmp(cls, L"Shell_TrayWnd") == 0 || _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+    }
+    return FALSE;
+}
+
+// Brings the game window to the front once per window, right after the frame is
+// stripped. When the user clicks another window (usually Steam) during the 5-7 s
+// startup, Windows opens the game window behind it, and a borderless window has
+// no exclusive-fullscreen takeover to cover the screen.
+static void bl_raise(HWND hwnd) {
+    if (!IsWindow(hwnd) || IsIconic(hwnd)) return;
+    HWND fg = GetForegroundWindow();
+    if (fg == hwnd) return;
+    if (!bl_fg_is_launcher(fg)) {
+        // The user went to another program on purpose: do not take the focus.
+        bl_flash(hwnd);
+        logp("raise skipped: another program is in front\n");
+        return;
+    }
+    DWORD me = GetCurrentThreadId();
+    DWORD fgpid = 0;
+    DWORD fgt = fg ? GetWindowThreadProcessId(fg, &fgpid) : 0;
+    // Sharing input state with the foreground thread lets SetForegroundWindow
+    // pass the foreground lock. Only for a live window of another process.
+    BOOL att = fgt && fgt != me && fgpid != GetCurrentProcessId() && !IsHungAppWindow(fg) &&
+               AttachThreadInput(me, fgt, TRUE);
+    BOOL ok = SetForegroundWindow(hwnd);
+    DWORD err = ok ? 0 : GetLastError();
+    if (att) AttachThreadInput(me, fgt, FALSE);
+    if (ok) {
+        logp("raise ok\n");
+    } else {
+        bl_flash(hwnd);
+        logp("raise failed (%lu), taskbar button flashes\n", err);
+    }
+}
+
+static void bl_apply(HWND hwnd, BOOL *logged, HWND *raised) {
+    if (!IsWindow(hwnd) || IsIconic(hwnd)) return;
     HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if (!hm) return;
     MONITORINFO mi;
@@ -83,6 +189,9 @@ static void bl_apply(HWND hwnd, BOOL *logged) {
     const LONG strip_ex = WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE;
     LONG new_style = (style & ~strip_style) | WS_POPUP;
     LONG new_ex = ex & ~strip_ex;
+    // Add WS_EX_APPWINDOW only to a window whose frame we strip now, so that an
+    // exclusive-fullscreen window (no frame bits) never counts as different.
+    if (style & strip_style) new_ex |= WS_EX_APPWINDOW;
 
     BOOL style_diff = (new_style != style) || (new_ex != ex);
     BOOL rect_diff = (wr.left != mx || wr.top != my || (wr.right - wr.left) != mw || (wr.bottom - wr.top) != mh);
@@ -108,6 +217,17 @@ static void bl_apply(HWND hwnd, BOOL *logged) {
         *logged = TRUE;
         logp("borderless applied: %dx%d at (%d,%d)\n", mw, mh, mx, my);
     }
+    // Once per window: a window that the game re-creates gets the same treatment.
+    if (*raised != hwnd) {
+        *raised = hwnd;
+        // Wait (bounded) until the game thread has handled the queued style
+        // change, so that the taskbar and the activation see the new window.
+        DWORD_PTR res;
+        SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 2000, &res);
+        if (!IsWindow(hwnd)) return;
+        bl_taskbar(hwnd);
+        bl_raise(hwnd);
+    }
 }
 
 static DWORD WINAPI borderless_watcher(LPVOID p) {
@@ -115,6 +235,7 @@ static DWORD WINAPI borderless_watcher(LPVOID p) {
     // Let Steam bootstrap and D3D9 CreateDevice finish cleanly before touching window styles.
     Sleep(2500);
     BOOL logged = FALSE;
+    HWND raised = NULL;
     BOOL settled = FALSE;
     DWORD pid = GetCurrentProcessId();
     for (;;) {
@@ -125,7 +246,7 @@ static DWORD WINAPI borderless_watcher(LPVOID p) {
                 settled = TRUE;
                 Sleep(500);
             }
-            bl_apply(f.hwnd, &logged);
+            bl_apply(f.hwnd, &logged, &raised);
         }
         Sleep(logged ? 1000 : 250);
     }

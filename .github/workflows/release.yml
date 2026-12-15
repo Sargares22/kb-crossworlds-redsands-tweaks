@@ -44,7 +44,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           & $gcc32 -O2 -Wall -Wextra -shared `
             -o cmd\kbtweak\assets\d3d9.dll proxy\d3d9_proxy.c proxy\d3d9_proxy.def `
-            -luser32 -lshell32 -lgdi32 -static-libgcc
+            -luser32 -lshell32 -lgdi32 -lole32 -static-libgcc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -ldflags "-s -w" -o cmd\kbtweak\assets\kbshops.exe ./cmd/kbshops
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
